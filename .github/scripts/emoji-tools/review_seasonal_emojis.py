@@ -14,7 +14,6 @@ from review_utils import (
     getStatsHtml,
     BaseReviewHandler,
     runReviewServer,
-    loadReviewedFiles,
     saveReviewedFiles,
 )
 
@@ -22,19 +21,22 @@ from review_utils import (
 PORT = 8754
 
 
-def findOriginalEmoji(repoPath: Path, emojiName: str) -> Path | None:
-    """Find the original emoji in the repo by name."""
+def buildOriginalIndex(repoPath: Path) -> dict[str, Path]:
+    """Map lowercase emoji name to its original file in the repo (excluding seasonal folders)."""
     excludeDirs = {".git", ".github", ".claude", ".vscode", "Seasonal", "worker"}
+    index: dict[str, Path] = {}
 
     for root, dirs, files in os.walk(repoPath):
         dirs[:] = [d for d in dirs if d not in excludeDirs]
 
         for filename in files:
             filePath = Path(root) / filename
-            if filePath.stem.lower() == emojiName.lower() and filePath.suffix.lower() in EMOJI_EXTENSIONS:
-                return filePath
+            isEmoji = filePath.suffix.lower() in EMOJI_EXTENSIONS
+            isNewName = filePath.stem.lower() not in index
+            if isEmoji and isNewName:
+                index[filePath.stem.lower()] = filePath
 
-    return None
+    return index
 
 
 def generateHtml(emojiData: list[dict], tag: str, repoPath: Path) -> str:
@@ -164,10 +166,12 @@ def generateHtml(emojiData: list[dict], tag: str, repoPath: Path) -> str:
                 else if (d === 'approve') approved++;
             }}
 
+            const toDelete = emojis.length - approved;
             document.getElementById('summaryText').textContent =
-                `Approved: ${{approved}} | Denied: ${{denied}} | Skipped: ${{emojis.length - approved - denied}}`;
+                `Approved: ${{approved}} | Denied: ${{denied}} | Skipped: ${{emojis.length - approved - denied}} | ` +
+                `${{toDelete}} unapproved file(s) will be deleted`;
 
-            if (denied === 0) {{
+            if (toDelete === 0) {{
                 document.getElementById('finishBtn').textContent = 'Close';
             }}
 
@@ -180,14 +184,14 @@ def generateHtml(emojiData: list[dict], tag: str, repoPath: Path) -> str:
 
             const reviewedPaths = [];
             const deniedFiles = [];
-            for (const [idx, decision] of Object.entries(decisions)) {{
-                if (decision === 'approve') {{
-                    reviewedPaths.push(emojis[idx].relativePath);
-                }} else if (decision === 'deny') {{
-                    deniedFiles.push(emojis[idx].seasonalPath);
-                    reviewedPaths.push(emojis[idx].relativePath);
+            emojis.forEach((emoji, idx) => {{
+                const isApproved = decisions[idx] === 'approve';
+                if (isApproved) {{
+                    reviewedPaths.push(emoji.relativePath);
+                    return;
                 }}
-            }}
+                deniedFiles.push(emoji.seasonalPath);
+            }});
 
             btn.disabled = true;
             btn.textContent = 'Saving...';
@@ -317,29 +321,20 @@ def main():
         print(f"Folder not found: {folder}")
         return
 
-    print("Loading reviewed files from .github/reviewed-files.json...")
-    alreadyReviewed = loadReviewedFiles(repoPath)
-    print(f"Found {len(alreadyReviewed)} reviewed emoji names.")
-    print()
-
     emojis = getEmojisInFolder(folder)
     if not emojis:
         print("No emojis found in folder.")
         return
 
-    emojis = [e for e in emojis if e.stem.lower() not in alreadyReviewed]
-
-    if not emojis:
-        print("All emojis have already been reviewed.")
-        return
-
     print(f"Found {len(emojis)} emojis to review.")
+    print("Indexing original emojis...")
+    originalIndex = buildOriginalIndex(repoPath)
 
     emojiData = []
     for emojiPath in emojis:
         emojiName = emojiPath.stem
         relativePath = str(emojiPath.relative_to(repoPath)).replace("\\", "/")
-        originalPath = findOriginalEmoji(repoPath, emojiName)
+        originalPath = originalIndex.get(emojiName.lower())
 
         emojiData.append({
             "name": emojiName,
